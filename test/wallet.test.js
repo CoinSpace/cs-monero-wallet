@@ -301,12 +301,6 @@ describe('MoneroWallet', () => {
       ], [
         'lastTxInfo', LAST_TX_INFO,
       ]]);
-      const mock = sinon.mock(storage);
-      mock.expects('set').withArgs('balance', '7123456789000').once();
-      mock.expects('set').withArgs('balance', '5622187809000').once();
-      mock.expects('set').withArgs('keyImages', KEY_IMAGES).once();
-      mock.expects('set').withArgs('txInfos', INITIAL_TX_INFOS).once();
-      mock.expects('set').withArgs('txInfos', [...INITIAL_TX_INFOS, LAST_TX_INFO]).once();
       sinon.stub(defaultOptions, 'request')
         .withArgs({
           seed: 'device',
@@ -330,7 +324,11 @@ describe('MoneroWallet', () => {
       await wallet.load();
       assert.equal(wallet.state, Wallet.STATE_LOADED);
       assert.equal(wallet.balance.value, 5_622187809000n);
-      mock.verify();
+      assert.equal(storage.get('balance'), '5622187809000');
+      assert.deepEqual(storage.get('keyImages'), KEY_IMAGES);
+      assert.deepEqual(storage.get('txInfos'), [...INITIAL_TX_INFOS, LAST_TX_INFO]);
+      assert.equal(storage.has('lastTxInfo'), false);
+      assert.equal(storage.has('pendingTxInfos'), false);
     });
 
     it('should load with invalid lastTxInfo', async () => {
@@ -351,9 +349,6 @@ describe('MoneroWallet', () => {
       ], [
         'lastTxInfo', LAST_TX_INFO,
       ]]);
-      const mock = sinon.mock(storage);
-      mock.expects('set').withArgs('balance', '7123456789000').once();
-      mock.expects('set').withArgs('txInfos', INITIAL_TX_INFOS).once();
       sinon.stub(defaultOptions, 'request')
         .withArgs({
           seed: 'device',
@@ -377,7 +372,10 @@ describe('MoneroWallet', () => {
       await wallet.load();
       assert.equal(wallet.state, Wallet.STATE_LOADED);
       assert.equal(wallet.balance.value, 7_123456789000n);
-      mock.verify();
+      assert.equal(storage.get('balance'), '7123456789000');
+      assert.deepEqual(storage.get('txInfos'), INITIAL_TX_INFOS);
+      assert.equal(storage.has('lastTxInfo'), false);
+      assert.equal(storage.has('pendingTxInfos'), false);
     });
   });
 
@@ -1000,7 +998,7 @@ describe('MoneroWallet', () => {
       assert.equal(txInfo.meta.to, tx.to);
     });
 
-    it('should save last tx id on fail', async () => {
+    it('should save pending tx info on fail', async () => {
       const storage = sinon.mock(defaultOptions.storage);
       sinon.stub(defaultOptions, 'request')
         .withArgs({
@@ -1052,7 +1050,7 @@ describe('MoneroWallet', () => {
       await wallet.open(RANDOM_PUBLIC_KEY);
       await wallet.load();
 
-      storage.expects('set').withArgs('lastTxInfo', sinon.match.object).once();
+      storage.expects('set').withArgs('pendingTxInfos', sinon.match.array).once();
       storage.expects('set').withArgs('keyImages', KEY_IMAGES).once();
       storage.expects('save').once();
 
@@ -1067,6 +1065,149 @@ describe('MoneroWallet', () => {
         name: 'Error',
       });
       storage.verify();
+    });
+  });
+
+  describe('several tabs', () => {
+    const TX_ID = 'e28464110a36f76bff7e2524a74403936c244a91773d80be3e7fde12efe45b1a';
+    let server;
+
+    // every tab has its own copy of data, server keeps the last saved one
+    class ServerStorage {
+      #data = JSON.parse(server);
+      get(key) { return this.#data[key]; }
+      set(key, value) { this.#data[key] = value; }
+      delete(key) { delete this.#data[key]; }
+      async refresh() { this.#data = JSON.parse(server); }
+      async save() { server = JSON.stringify(this.#data); }
+    }
+
+    async function openTab(sendTransaction, unavailableTxIds = []) {
+      const wallet = new Wallet({
+        ...defaultOptions,
+        storage: new ServerStorage(),
+        async request({ url }) {
+          if (url.startsWith('api/v1/txs/')) {
+            const ids = url.replace('api/v1/txs/', '').split(',');
+            if (ids.some((id) => unavailableTxIds.includes(id))) throw new Error('network error');
+            return transactions(ids);
+          }
+          if (url === 'api/v1/estimatefee') return FEE;
+          if (url === 'api/v1/outputs/random') return [];
+          if (url === 'api/v4/csfee') return CS_FEE;
+          if (url === 'api/v1/tx/send') return sendTransaction();
+          throw new Error(`unexpected request ${url}`);
+        },
+      });
+      await wallet.open(RANDOM_PUBLIC_KEY);
+      await wallet.load();
+      return wallet;
+    }
+
+    function send(wallet, value = 4_000000000000n) {
+      return wallet.createTransaction({
+        address: DESTIONATION_ADDRESS,
+        amount: new Amount(value, wallet.crypto.decimals),
+        feeRate: Wallet.FEE_RATE_DEFAULT,
+        price: COIN_PRICE,
+      }, RANDOM_SEED);
+    }
+
+    const accept = async () => ({ txId: TX_ID });
+    const reject = async () => { throw new Error('rejected'); };
+
+    beforeEach(() => {
+      server = JSON.stringify({ txInfos: TX_INFOS, keyImages: KEY_IMAGES, createdAt: 1 });
+    });
+
+    it('should keep transaction sent from another tab', async () => {
+      const tab1 = await openTab(accept);
+      const tab2 = await openTab(reject);
+
+      await send(tab1);
+      const { txKey } = (await tab1.loadTransaction(TX_ID)).meta;
+      assert.equal(txKey.length, 64);
+      await assert.rejects(send(tab2, 1_000000000000n), { message: 'rejected' });
+
+      // the second tab knows about spent outputs
+      assert.equal(tab2.balance.value, 9_604261829001n);
+      const txInfo = JSON.parse(server).txInfos.find((item) => item.txId === TX_ID);
+      assert.deepEqual(txInfo.meta, { txKey, to: DESTIONATION_ADDRESS });
+
+      const reloaded = await openTab(reject);
+      assert.equal(reloaded.balance.value, 9_604261829001n);
+      assert.equal((await reloaded.loadTransaction(TX_ID)).meta.txKey, txKey);
+      assert.equal(reloaded.storage.get('pendingTxInfos'), undefined);
+    });
+
+    it('should validate amount again if outputs were spent in another tab', async () => {
+      let sent = false;
+      const tab1 = await openTab(accept);
+      const tab2 = await openTab(async () => { sent = true; });
+      await send(tab1);
+      await assert.rejects(send(tab2, 12_000000000000n), { name: 'BigAmountError' });
+      assert.equal(sent, false);
+    });
+
+    it('should keep pending transactions of both tabs', async () => {
+      const tab1 = await openTab(reject);
+      const tab2 = await openTab(reject);
+      await assert.rejects(send(tab1), { message: 'rejected' });
+      await assert.rejects(send(tab2), { message: 'rejected' });
+      const { pendingTxInfos } = JSON.parse(server);
+      assert.equal(pendingTxInfos.length, 2);
+      assert.ok(pendingTxInfos.every((item) => item.meta.txKey.length === 64));
+    });
+
+    it('should not lose transaction saved while another one is being sent', async () => {
+      const txInfo = TX_INFOS[0];
+      server = JSON.stringify({ ...JSON.parse(server), txInfos: TX_INFOS.slice(1) });
+      const tab = await openTab(async () => {
+        // another tab saves its transaction
+        const data = JSON.parse(server);
+        data.txInfos.push({ ...txInfo, meta: { txKey: 'key' } });
+        server = JSON.stringify(data);
+        return { txId: TX_ID };
+      });
+      await send(tab, 1_000000000000n);
+      const { txInfos, pendingTxInfos } = JSON.parse(server);
+      assert.equal(txInfos.length, TX_INFOS.length + 1);
+      assert.equal(txInfos.find((item) => item.txId === txInfo.txId).meta.txKey, 'key');
+      assert.ok(txInfos.find((item) => item.txId === TX_ID).meta.txKey);
+      // real id differs from the id in fixtures
+      assert.equal(pendingTxInfos.length, 1);
+    });
+
+    it('should add known and delete unknown pending transactions on load', async () => {
+      server = JSON.stringify({
+        ...JSON.parse(server),
+        keyImages: KEY_IMAGES,
+        txInfos: TX_INFOS.slice(0, -1),
+        pendingTxInfos: [{ txId: 'a'.repeat(64) }, { ...TX_INFOS.at(-1), meta: { txKey: 'key' } }],
+      });
+      const wallet = await openTab(reject);
+      assert.equal((await wallet.loadTransaction(TX_INFOS.at(-1).txId)).meta.txKey, 'key');
+      assert.equal(JSON.parse(server).txInfos.length, TX_INFOS.length);
+      assert.equal(JSON.parse(server).pendingTxInfos, undefined);
+    });
+
+    it('should keep pending transaction on network error', async () => {
+      const pendingTxInfos = [{ txId: 'a'.repeat(64) }];
+      server = JSON.stringify({ ...JSON.parse(server), pendingTxInfos });
+      await assert.rejects(openTab(reject, ['a'.repeat(64)]), { message: 'network error' });
+      assert.deepEqual(JSON.parse(server).pendingTxInfos, pendingTxInfos);
+    });
+
+    it('should not change amount and fee when transactions are processed again', async () => {
+      const tab = await openTab(accept);
+      await send(tab);
+      const reloaded = await openTab(accept);
+      for (const { txId } of [...TX_INFOS, { txId: TX_ID }]) {
+        const actual = await tab.loadTransaction(txId);
+        const expected = await reloaded.loadTransaction(txId);
+        assert.equal(actual.fee.value, expected.fee.value);
+        assert.equal(actual.amount.value, expected.amount.value);
+      }
     });
   });
 
