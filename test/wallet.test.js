@@ -2,6 +2,7 @@
 import { Buffer } from 'buffer';
 import assert from 'assert/strict';
 import fs from 'fs/promises';
+import process from 'process';
 import sinon from 'sinon';
 
 import { Amount } from '@coinspace/cs-common';
@@ -71,9 +72,11 @@ class Storage extends Map {
 }
 
 let defaultOptions;
+let rejectionListeners;
 
 describe('MoneroWallet', () => {
   beforeEach(() => {
+    rejectionListeners = process.listeners('unhandledRejection');
     defaultOptions = {
       crypto: moneroATmonero,
       platform: moneroATmonero,
@@ -94,6 +97,12 @@ describe('MoneroWallet', () => {
 
   afterEach(() => {
     sinon.restore();
+    // every loaded MoneroCoreJS module adds its own listener in Node.js
+    for (const listener of process.listeners('unhandledRejection')) {
+      if (!rejectionListeners.includes(listener)) {
+        process.off('unhandledRejection', listener);
+      }
+    }
   });
 
   describe('constructor', () => {
@@ -1065,6 +1074,63 @@ describe('MoneroWallet', () => {
         name: 'Error',
       });
       storage.verify();
+    });
+  });
+
+  describe('createTransaction near max amount', () => {
+    // the only output is 2 XMR
+    const TX_ID = '94d1ec6fa674d88656eb72a278bf597f0e48720f7e95e463d39e21f5c0d281a1';
+    let wallet;
+    let options;
+    let maxAmount;
+    let sent;
+
+    beforeEach(async () => {
+      sent = 0;
+      wallet = new Wallet({
+        ...defaultOptions,
+        storage: new Storage([['txInfos', [{ txId: TX_ID }]], ['keyImages', KEY_IMAGES]]),
+        async request({ url }) {
+          if (url === `api/v1/txs/${TX_ID}`) return transactions([TX_ID]);
+          if (url === 'api/v1/estimatefee') return FEE;
+          if (url === 'api/v1/outputs/random') return [];
+          if (url === 'api/v4/csfee') return CS_FEE;
+          if (url === 'api/v1/tx/send') {
+            sent++;
+            throw new Error('stop after sending');
+          }
+          throw new Error(`unexpected request ${url}`);
+        },
+      });
+      await wallet.open(RANDOM_PUBLIC_KEY);
+      await wallet.load();
+      options = { address: DESTIONATION_ADDRESS, feeRate: Wallet.FEE_RATE_DEFAULT, price: COIN_PRICE };
+      maxAmount = (await wallet.estimateMaxAmount(options)).value;
+    });
+
+    it('should add the rest to fee if it is not enough for change output', async () => {
+      const amount = new Amount(maxAmount - 50_000000n, wallet.crypto.decimals);
+      await wallet.validateAmount({ ...options, amount });
+      const fee = await wallet.estimateTransactionFee({ ...options, amount });
+      assert.equal(amount.value + fee.value, wallet.balance.value);
+      await assert.rejects(wallet.createTransaction({ ...options, amount }, RANDOM_SEED), {
+        message: 'stop after sending',
+      });
+      assert.equal(sent, 1);
+    });
+
+    it('should not create transaction if amount is bigger than max amount', async () => {
+      const amount = new Amount(maxAmount + 1_000000n, wallet.crypto.decimals);
+      await assert.rejects(wallet.createTransaction({ ...options, amount }, RANDOM_SEED), (err) => {
+        assert.equal(err.name, 'BigAmountError');
+        assert.equal(err.amount.value, maxAmount);
+        return true;
+      });
+      assert.equal(sent, 0);
+      assert.equal(wallet.storage.has('pendingTxInfos'), false);
+      // fee can be still estimated
+      const fee = await wallet.estimateTransactionFee({ ...options, amount });
+      assert.ok(fee.value > 0n);
     });
   });
 
